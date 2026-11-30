@@ -1,205 +1,264 @@
-# relay-think-fix
+# tm的，把思考还给我！
 
-A local proxy that fixes **silently dropped reasoning** on Anthropic-compatible
-relay providers, so Claude Code (and other Anthropic clients) actually get
-thinking blocks back when the upstream model did think.
+### Give the f\*\*king thinking back to me
 
-If you pay for a relay that resells DeepSeek / GLM / Qwen behind an
-Anthropic-shaped API, and your client keeps showing "thinking" with nothing in
-it, or no thinking at all on tool-calling turns, this is probably why.
+一个本地代理，修好 Anthropic 兼容中转站**静默吞掉推理**的问题，让 Claude Code
+真正拿到上游模型想过的内容。
 
-## The problem
+如果你买的中转站在 Anthropic 协议后面转卖 DeepSeek / GLM / Qwen，而你的客户端
+显示"思考中"却什么都没有，或者在工具调用轮次上干脆没有思考块 —— 大概率就是这里。
 
-Reasoning works when you test the relay by hand, then disappears in real
-agentic use. Three distinct failures were measured on real relays; each has its
-own cause and its own fix.
+> 名字来自一个深夜：社区里问这个问题的人不少，解决了的没有。
 
-### 1. Reasoning vanishes on tool-result turns
+---
 
-Reproduced on three independent relays with two model families
-(deepseek-v4.1-flash, glm-5.3-flash).
+## 问题长什么样
 
-A request whose last user turn is a bare `tool_result` comes back with
-`reasoning_tokens: 0` from upstream. The model really does skip reasoning -
-this is not the client discarding it. The relay's own billing receipt shows it:
+手工测中转站时推理正常，一进真实 agent 循环就消失。实测到三类失败，成因和修法各不相同。
+
+### 1. tool_result 轮次上推理蒸发
+
+在三家独立中转站、两个模型家族（deepseek-v4.1-flash、glm-5.3-flash）复现。
+
+当最后一条 user 消息是**纯 `tool_result`** 时，上游返回 `reasoning_tokens: 0`。
+模型是真的跳过了推理，不是客户端丢弃 —— 中转站自己的计费回执可以证明：
 
 ```
 billing_usage.openai_usage.completion_tokens_details.reasoning_tokens = 0
 ```
 
-Replace the `tool_result` block with a plain text block and reasoning returns
-immediately (370 / 236 / 460 characters across runs).
+把 `tool_result` 块换成普通文本块，推理立刻回来（三次运行分别 370 / 236 / 460 字符）。
 
-Because every agentic loop is mostly tool-result turns, this is where a session
-loses its reasoning: measured 288 consecutive turns with zero reasoning in one
-real session.
+因为 agent 循环绝大部分都是 tool_result 轮次，一个会话就是从这里开始变傻的。
 
-**Fix:** append a short instruction when the last user turn is a pure
-`tool_result`. It must go into the top-level `system` field, not `messages` -
-a `role:"system"` entry inside `messages` is invalid Anthropic shape, and relays
-that translate to OpenAI flatten it into a user turn, so the model reads it as
-the human talking (observed: the nudge text kept arriving as a user message).
+### 2. 注入提示词后仍有约一半轮次不思考
 
-### 2. Empty reasoning even after the nudge
+即使注入了，仍有大量轮次返回空思考。
 
-About 2 in 10 nudged turns still come back as a shell: `thinking_chars <= 1`
-and `reasoning_tokens <= 1`.
+**这是本仓库最重要的一条结论，也是我们绕了最远的路才找到的：**
 
-**Fix:** buffer the response until the thinking block is decided; if it came
-back empty, retry with a stronger instruction.
+把同一句话放在不同位置，效果差一倍。
 
-Repeating that instruction **verbatim** works better than paraphrasing it.
-Measured on an OpenAI-protocol relay, 10 samples per arm:
-
-| approach | non-empty | median reasoning_tokens |
+| 注入位置 | 有思考比例 | 样本 |
 |---|---|---|
-| no nudge | 7/10 | 114 |
-| nudge, once | 10/10 | 156 |
-| **nudge, repeated twice** | **10/10** | **245** |
-| "must think" x3 (different wording) | 10/10 | 154 |
+| 不注入 | 43% | n=30 |
+| 放进顶层 `system` 字段 | **50%** | n=30 |
+| 放进 `messages` 末尾（role=user） | **90%** | n=30 |
+| `messages` 末尾 + 上一轮失败记录也在历史里 | 93% | n=30 |
 
-Verbatim repetition of the full instruction beats escalating the language.
+同一段 62 条消息 / 32.8 万 token 的前缀，同一句很短的话，唯一的差别是它落在
+哪个字段。
 
-### 3. redacted_thinking with readable text
+**中转站把 `system` 当背景设定，模型基本无视；`messages` 里的内容它必须正面回应。**
 
-Some relays stream readable reasoning inside a `redacted_thinking` block.
-Claude Code's schema for that block is `{type, data}` only, so the
-`thinking_delta` text is discarded.
-
-**Fix:** rewrite `content_block_start` redacted_thinking into thinking,
-borrowing the relay's opaque id as the signature.
-
-## Where the money goes
-
-The naive implementation of fix 2 - "abort as soon as it looks empty, then
-retry" - is expensive in a way that is easy to miss.
-
-Measured on a ~500k-token conversation:
+更反直觉的是：**话越长效果越差。** 我们试过 700+ 字的强制指令（身份设定 / 准入
+条件 / 五条硬要求 / 违者作废），结果 44%，比不注入还低。真正的有效句子是：
 
 ```
-aborted attempt   input=529,763  cache_read=0        cost Y0.053
-the retry         input=514,126  cache_read=509,568  cost Y0.002
+先想清楚，想清楚就直接动手做。
 ```
 
-The aborted attempt was billed **at full input price with no cache hit** -
-25x the cost of the retry that actually succeeded. Over one afternoon this
-pattern accounted for 87% of the bill on that account.
+六个字。
 
-Two things follow, and both are implemented here:
+### 3. `redacted_thinking` 里其实有可读文本
 
-- **Decide late.** Only conclude from a state that is actually conclusive:
-  thinking text has arrived, or the response is complete. Do not cut a stream
-  halfway to "save time" - you pay for the whole prompt either way.
-- **Gate retries by prompt size.** A retry re-sends everything. Above
-  `OD_PROXY_RETRY_MAX_INPUT` (default 60k estimated tokens) retrying is not
-  worth it. The exception is a turn that already committed to an answer or a
-  tool call with no reasoning at all: nothing useful is discarded there, so it
-  retries regardless of size.
+有些中转站把可读的推理塞进 `redacted_thinking` 块。Claude Code 对该块的 schema
+只有 `{type, data}`，于是 `thinking_delta` 的文本被丢弃。
 
-Caveat worth stating plainly: relays differ in how they bill an aborted
-stream. One relay was measured charging full price for a cut connection; that
-result may not generalise. Measure your own relay before trusting the numbers.
+**修法：** 把 `content_block_start` 的 redacted_thinking 改写成 thinking，用中转站
+的不透明 id 当 signature。
 
-## What this does not fix
+---
 
-- **Reasoning that is hidden rather than absent.** Some relays return a
-  thinking block whose content is a single space character. That is reasoning
-  that happened and was blanked out; the proxy cannot recover text the relay
-  never sent. Tell the two apart by whether a thinking block exists at all.
-- **Relays without an Anthropic endpoint at all.** A relay that only speaks
-  OpenAI `/chat/completions` needs a protocol translator in front of it (for
-  example CLIProxyAPI). This proxy must sit on the Anthropic side of that
-  translator, because it inspects and rewrites Anthropic content blocks.
-- **The model choosing not to think on simple turns.** If the upstream decides
-  a turn is trivial, the retry will not invent reasoning.
+## 几个反复踩过的坑
 
-## Install
+这些不是理论，每一条都让某次实验白跑。
 
-Python 3.9+, no third-party dependencies.
+**重试不能重复同一句话。** 逐字重复同一句，第 2、3 次重试发的是一模一样的请求。
+统计 771 次重试只救回 30.9%，约等于一次有效重试的收益。每次重试必须换说法。
+
+**重试的句子不能指控模型。** 我们写过「你还没分析呢」「又跳过了思考」，本意是催它
+思考。实际效果是：模型以为用户报告了缺陷，把**用户已经批准的计划**扔掉，从头
+重新分析一遍 —— 而且会反复发生。
+
+一句话总结：**重试语句必须只向前推，不能往回倒。**
+
+**识别不到自己写的句子，就会叠加。** 如果 `_is_nudge()` 的词表里没有新写的句子，
+每次重试都会**追加**而不是**替换**，请求里最后会有三条连续的 user 消息说同一件事。
+
+**判定"没思考"要小心长短正文。** 一个 `thinking` 为空但正文写了 8000 字的响应，
+很可能推理就在正文里。把它当盲输出丢掉重试，用户看到的就是"分析→过目→再分析"
+的无限循环。
+
+**摘要请求天生不需要思考。** Claude Code 会定期发进度摘要（"用 3-5 个词描述你
+刚才做了什么"）。这类轮次必须豁免，否则每次都要重发整份对话去索取它本来就不该
+产生的推理。
+
+---
+
+## 钱花在哪
+
+"一看像是空的就掐断重试"这个朴素实现，代价高得不容易察觉。
+
+在约 50 万 token 的会话上实测：
+
+```
+被掐断的尝试   input=529,763  cache_read=0        花费 ¥0.053
+成功的那次重试  input=514,126  cache_read=509,568  花费 ¥0.002
+```
+
+被掐断的那次按**全价、零缓存命中**计费 —— 是成功重试的 **25 倍**。一个下午下来，
+这个模式占掉了该账户 **87%** 的账单。
+
+两条推论，都实现在代码里：
+
+- **晚点下结论。** 只在真正确定的状态下才判定：思考文本已到达，或响应已结束。
+  别为了"省时间"从一半掐断流 —— 整份 prompt 你都要付钱。
+- **重试按类型给预算。** 工具调用无思考只重试 1 次（实测 22 次熔断里 18 次是这种，
+  且几乎救不回来）；直接输出正文无思考保留 3 次（那才是真正危险的盲输出）。
+
+---
+
+## 本代理不修什么
+
+- **推理被抹掉，而非没发生。** 有些中转站返回的 thinking 块内容是一个空格。
+  那是想过、被清空了；代理无法恢复中转站从未发送的文本。区分方法看有没有 thinking
+  块本体。
+- **上游完全没有 Anthropic 端点。** 只讲 OpenAI `/chat/completions` 的中转站，
+  需要先有协议转换层。本代理必须坐在转换层的 **Anthropic 这一侧**，因为它要检查和
+  重写 Anthropic 内容块。
+- **模型在简单轮次上主动不思考。** 如果上游认为这轮很简单，重试也变不出推理。
+
+---
+
+## 安装
+
+Python 3.9+，无第三方依赖。
 
 ```bash
-git clone https://github.com/<you>/relay-think-fix
-cd relay-think-fix
+git clone https://github.com/f25h-233/give-thinking-back
+cd give-thinking-back
 ```
 
-Point it at your relay and start it:
+指向你的中转站并启动：
 
 ```bash
 OD_PROXY_UPSTREAM=https://your-relay.example.com python3 relay_think_fix.py
 ```
 
-Then set your client's base URL to the local listener:
+然后把客户端的 base URL 指向本地监听：
 
 ```bash
 export ANTHROPIC_BASE_URL=http://127.0.0.1:18997
 ```
 
-For several relays, one listener each, so switching providers in your client
-does not need a restart:
+多个中转站就开多个监听，切换时不用重启：
 
 ```bash
 OD_PROXY_ROUTES=18997=relay-a.example.com,18996=relay-b.example.com \
   python3 relay_think_fix.py
 ```
 
-On Windows, edit `start-proxy.bat` and double-click it.
+Windows 下改 `start-proxy.bat` 后双击即可。
 
-### Runtime upstream switching
+---
+
+## 三种注入策略，可运行时切换
 
 ```bash
-curl "http://127.0.0.1:18997/__admin/upstream"
-curl "http://127.0.0.1:18997/__admin/upstream?set=relay-b.example.com"
+./switch-think-mode.cmd              # 查看当前策略和三句提示词
+./switch-think-mode.cmd mode retry   # 默认：首发不注入，失败才追
+./switch-think-mode.cmd mode first   # 每轮都注入，加在末尾
+./switch-think-mode.cmd mode middle  # 每轮都注入，插在对话中段
+./switch-think-mode.cmd nudge A      # 措辞组 A（强调"做"）
+./switch-think-mode.cmd nudge B      # 措辞组 B（思考归 thinking，正文归动作）
 ```
 
-No restart, no effect on other listeners, takes effect on the next request.
+两根轴互相独立，可以交叉做 A/B。切换即时生效，写入日志，每条请求记录都带
+`mode=` 和 `nudge_set=`，事后能按策略切数据。
 
-## Verifying it works on your relay
+（Windows `.cmd`；其他平台照抄里面的 curl 即可。）
 
-Watch the log. Every request gets one JSONL line with the numbers that matter:
+---
+
+## 按会话过滤日志
+
+```bash
+python sess_report.py                 # 所有会话总览
+python sess_report.py <session-prefix> # 单个会话明细
+```
+
+会话 ID 取自 `X-Claude-Code-Session-Id` 请求头。输出长这样：
+
+```
+session                                 turns  think think+act    fused  last seen
+15878145-7e34-455c-80d4-1b66a3051fca       26     18       18        0  21:45:07
+```
+
+---
+
+## 验证它在你的中转站上有没有用
+
+看日志。每个请求一行 JSONL：
 
 ```json
 {"t":"...","port":18997,"kind":"sse","injected":true,"retried":true,
+ "attempts":2,"mode":"retry","nudge_set":"B","sess":"15878145-...",
  "stats":{"thinking_chars":1432,"reasoning_tokens":530,
           "decided_by":"thinking_ok","blocks":["thinking","tool_use"]}}
 ```
 
-`decided_by` tells you why the proxy stopped waiting:
+`decided_by` 告诉你代理为什么停止等待：
 
-| value | meaning |
+| 值 | 含义 |
 |---|---|
-| `thinking_ok` | reasoning arrived - normal |
-| `no_thinking_tool` | tool call with no reasoning - aborted and retried |
-| `no_thinking_answering` | text started with no reasoning - aborted and retried |
-| `complete` | response finished with no reasoning (retried if the prompt was small) |
-| `timed_out` | upstream stalled; passed through unjudged |
+| `thinking_ok` | 推理到了，正常 |
+| `no_thinking_tool` | 调工具但无推理 —— 掐断重试（1 次） |
+| `no_thinking_answering` | 开始输出正文但无推理 —— 掐断重试（3 次） |
+| `complete` | 响应结束仍无推理 |
+| `timed_out` | 上游卡住，原样放行不判定 |
 
-To inspect what the relay actually sent, dump raw frames:
+想看原始帧：
 
 ```bash
 OD_PROXY_RAW_DUMP=18997 OD_PROXY_RAW_DIR=./raw python3 relay_think_fix.py
 ```
 
-Then look for these three shapes in `raw-*.jsonl`:
+然后在 `raw-*.jsonl` 里找三种形状：
 
-- `content_block_start` with type `thinking`, then `thinking_delta` frames →
-  real reasoning.
-- `content_block_start` with type `thinking`, then a delta containing a single
-  space → reasoning happened and was blanked by the relay.
-- no thinking block at all → the model really did not reason.
+- `content_block_start` 类型 `thinking`，后跟 `thinking_delta` → 真的在思考
+- `content_block_start` 类型 `thinking`，delta 内容只有一个空格 → 想过，被中转抹了
+- 根本没有 thinking 块 → 模型真的没思考
 
-## Configuration
+---
 
-See `example.env` for every option. The ones that matter:
+## 配置
 
-| variable | default | what it does |
+见 `example.env`。关键几项：
+
+| 变量 | 默认 | 作用 |
 |---|---|---|
-| `OD_PROXY_REFLECT` | `1` | inject the nudge on tool-result turns |
-| `OD_PROXY_INJECT_TARGET` | `system` | where the nudge goes (`system` is correct) |
-| `OD_PROXY_EMPTY_RETRIES` | `3` | retries on empty reasoning |
-| `OD_PROXY_RETRY_MAX_INPUT` | `60000` | skip retries above this prompt size |
-| `OD_PROXY_ABORT_TEXT_MIN` | `20` | text chars that prove "answering blind" |
-| `OD_PROXY_EARLY_RELEASE` | `3` | thinking chars that prove "not empty" |
-| `OD_PROXY_DECIDE_TIMEOUT` | `180` | give up waiting on a stalled upstream |
+| `OD_PROXY_MODE` | `retry` | 注入策略：`retry` / `first` / `middle` |
+| `OD_PROXY_NUDGE_SET` | `A` | 提示词措辞组：`A` / `B` |
+| `OD_PROXY_INJECT_TARGET` | `messages` | 注入到哪个字段（**`messages` 才有效**） |
+| `OD_PROXY_THINK_MIN` | `3` | 多少字符算"思考了" |
+| `OD_PROXY_EMPTY_RETRIES` | `3` | 重试次数上限 |
+| `OD_PROXY_TOOL_RETRY_MAX` | `1` | 工具调用无思考的重试上限 |
+| `OD_PROXY_RETRY_MAX_INPUT` | `0` | 0 = 不限；设为正数则超过该 token 不重试 |
+| `OD_PROXY_ABORT_TEXT_MIN` | `20` | 正文多少字符判定"盲输出" |
+| `OD_PROXY_DECIDE_TIMEOUT` | `180` | 上游卡住时最多等多久 |
+
+---
+
+## 实测数据备注
+
+本仓库里的数字都来自真实请求，样本量标注在各处。需要说明的是：
+
+- 上游状态会漂移。同一份 prompt 在不同时段测，盲输出率从 43% 到 75% 都出现过。
+  任何 A/B 都必须**交错采样**，否则最后跑的那组会独吞上游状态变好的运气。
+- 我们因此踩过坑：一次顺序实验里威胁式提示词拿到 6/6，交错复测只有 3/6。
+
+---
 
 ## License
 
