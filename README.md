@@ -107,7 +107,7 @@ export ANTHROPIC_BASE_URL="http://127.0.0.1:18997"
 
 ## 附带工具
 
-- **`switch-think-mode.cmd`**：热切换脚本。可以在运行时无缝切换注入策略（`retry` / `first` / `middle`）和措辞策略组（`A` / `B`）。立刻生效无需重启进程，切换动作会自动落入日志。
+- **`switch-think-mode.cmd`**：热切换脚本。可以在运行时无缝切换注入策略（`retry` / `first` / `middle`）和措辞策略组（`B` / `C`）。立刻生效无需重启进程，切换动作会自动落入日志。
 - **`sess_report.py`**：会话分析工具。根据请求头里的 `X-Claude-Code-Session-Id`，将 JSONL 日志按会话提取并输出详细报表。
 
 ### 日志中的 `decided_by` 字段说明
@@ -224,7 +224,7 @@ export ANTHROPIC_BASE_URL="http://127.0.0.1:18997"
 
 ## Companion Tools
 
-- **`switch-think-mode.cmd`**: Hot-swap proxy strategies on the fly. Switch injection timings (`retry` / `first` / `middle`) and phrasing groups (`A` / `B`) with zero restarts needed. All mode switches are appended to the logs.
+- **`switch-think-mode.cmd`**: Hot-swap proxy strategies on the fly. Switch injection timings (`retry` / `first` / `middle`) and phrasing groups (`B` / `C`) with zero restarts needed. All mode switches are appended to the logs.
 - **`sess_report.py`**: Aggregates JSONL logs by `X-Claude-Code-Session-Id` headers to generate comprehensive session statistics.
 
 ### Understanding `decided_by` in Logs
